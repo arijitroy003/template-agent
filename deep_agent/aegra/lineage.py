@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from hashlib import sha256
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeGuard
 
 from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain.agents.middleware.types import OmitFromInput
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command, TracePolicy, omit_payload
 
 from deep_agent.aegra.mcp_apps import LINEAGE_TOOLS, extract_mcp_app_from_message
@@ -30,6 +30,7 @@ _SCOPE_TTL_SECONDS = 4 * 60 * 60
 # A leading slash cannot be the filename of a configured subagent. Switching
 # between the generated helper and a configured one must invalidate old grants.
 _IMPLICIT_GP = "/general-purpose"
+_NESTED_GP_PREFIX = _IMPLICIT_GP + "/"
 _GP_SHARED_HOOKS = frozenset({"PatchToolCallsMiddleware", "SummarizationMiddleware"})
 
 
@@ -77,12 +78,15 @@ def _traversal_origin(
     children = agent_config.get_all_subagent_configs()
     if child == _IMPLICIT_GP:
         return None if "general-purpose" in children else parent
-    origin = children.get(child)
+    name = child.removeprefix(_NESTED_GP_PREFIX)
+    origin = children.get(name)
     if not origin or origin.get("type") == "async":
+        return None
+    if name != child and origin.get("type") != "compiled":
         return None
     from deep_agent.src.infrastructure.subagents import resolve_subagent_config
 
-    origin = resolve_subagent_config(origin, parent, child)
+    origin = resolve_subagent_config(origin, parent, name)
     servers = origin.get("mcps") or []
     if servers and server not in servers:
         return None
@@ -144,10 +148,15 @@ def _allowed(server: str, tool: str, child: str | None) -> bool:
     required = {name, "task"} if child else {name}
     if not _middleware_allows(policy, required, child == _IMPLICIT_GP):
         return False
-    return source is policy or _middleware_allows(source, {name}, False)
+    if source is policy:
+        return True
+    # Compiled children can delegate again. Recheck their own task permission
+    # and helper profile on each click, even if direct traversal is allowed.
+    nested = bool(child and child.startswith(_NESTED_GP_PREFIX))
+    return _middleware_allows(source, required if nested else {name}, nested)
 
 
-def _general_purpose_middleware(middleware: list[Any]) -> list[Any]:
+def _general_purpose_middleware(middleware: list[Any], origin: str) -> list[Any]:
     """Keep inherited policy hooks without adding parent-only tools or hooks."""
     inherited = {
         "FilesystemMiddleware",
@@ -157,7 +166,7 @@ def _general_purpose_middleware(middleware: list[Any]) -> list[Any]:
         "OPAMiddleware",
         "ToolAccessMiddleware",
     }
-    hooks: list[Any] = [LineageMiddleware(subagent=_IMPLICIT_GP)]
+    hooks: list[Any] = [LineageMiddleware(subagent=origin)]
     for item in middleware:
         if isinstance(item, AuditMiddleware):
             hooks.append(item.for_agent("general-purpose"))
@@ -173,6 +182,7 @@ def with_general_purpose_lineage(
     tools: list[Any],
     middleware: list[Any],
     skills: list[str] | None,
+    compiled_parent: str | None = None,
 ) -> list[Any] | None:
     """Add the bridge to the implicit helper only when it can inherit traversal.
 
@@ -205,7 +215,8 @@ def with_general_purpose_lineage(
         spec["system_prompt"] = gp.system_prompt
     if skills:
         spec["skills"] = skills
-    spec["middleware"] = _general_purpose_middleware(middleware)
+    origin = _NESTED_GP_PREFIX + compiled_parent if compiled_parent else _IMPLICIT_GP
+    spec["middleware"] = _general_purpose_middleware(middleware, origin)
     return [spec, *(subagents or [])]
 
 
@@ -326,6 +337,31 @@ class LineageHistoryMiddleware(AgentMiddleware[_LineageState]):
         return await handler(request)
 
 
+def _successful_view(view: Any) -> TypeGuard[dict[str, Any]]:
+    return (
+        isinstance(view, dict)
+        and isinstance(view.get("toolCallId"), str)
+        and bool(view["toolCallId"])
+        and isinstance(view.get("toolName"), str)
+        and view["toolName"] in LINEAGE_TOOLS
+        and isinstance(view.get("result"), dict)
+        and not view["result"].get("isError")
+    )
+
+
+def _helper_calls(messages: list[Any]) -> set[str]:
+    """Only a task invocation can contribute a nested list of lineage views."""
+    return {
+        call_id
+        for message in messages
+        if isinstance(message, AIMessage)
+        for call in message.tool_calls
+        if call["name"] == "task"
+        and call["args"].get("subagent_type") == "general-purpose"
+        and (call_id := call.get("id"))
+    }
+
+
 class LineageMiddleware(LineageHistoryMiddleware):
     """Keep graphs on ToolMessage.artifact, separate from the assistant's text."""
 
@@ -370,22 +406,23 @@ class LineageMiddleware(LineageHistoryMiddleware):
         """Only successful MCP traversal artifacts cross a task boundary."""
         if self.subagent is None:
             return None
-        views = []
+        views: list[dict[str, Any]] = []
+        helpers = _helper_calls(state["messages"])
         for message in state["messages"]:
             if not isinstance(message, ToolMessage) or message.status != "success":
                 continue
             artifact = message.artifact
             if not isinstance(artifact, dict):
                 continue
+            if message.name == "task" and message.tool_call_id in helpers:
+                # Preserve the helper's original call IDs and grants. Never
+                # reissue them as direct reads by the compiled agent.
+                nested = artifact.get("mcp_apps")
+                if isinstance(nested, list):
+                    views.extend(filter(_successful_view, nested))
+                continue
             view = artifact.get("mcp_app") or artifact.get("lineage")
-            if (
-                isinstance(view, dict)
-                and view.get("toolCallId") == message.tool_call_id
-                and isinstance(view.get("toolName"), str)
-                and view.get("toolName") in LINEAGE_TOOLS
-                and isinstance(view.get("result"), dict)
-                and not view["result"].get("isError")
-            ):
+            if _successful_view(view) and view["toolCallId"] == message.tool_call_id:
                 views.append(view)
         return {"lineage_views": views} if views else None
 

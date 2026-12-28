@@ -1,5 +1,6 @@
 """Exercise real MCP adapters, task delegation and checkpoints without a live LLM."""
 
+import json
 import os
 from contextlib import asynccontextmanager
 from importlib.metadata import version
@@ -33,7 +34,7 @@ from deep_agent.aegra.mcp_apps import (
     capture_call_tool_result_for_app,
     prepare_tools_for_model,
 )
-from deep_agent.aegra.mcp_crypto import reset_mcp_crypto_cache
+from deep_agent.aegra.mcp_crypto import encrypt_secret, reset_mcp_crypto_cache
 from deep_agent.aegra.mcp_tool_auth import wrap_mcp_tools_for_auth
 from deep_agent.aegra.serialization import deserialize_message, serialize_message
 from deep_agent.src.agent.config import agent_config
@@ -604,6 +605,136 @@ def test_incompatible_helper_keeps_stock_graph(config, monkeypatch, disabled):
     assert create_deep_agent(subagents=subagents, **args)
 
 
+@pytest.mark.parametrize(
+    "direct", [False, True], ids=["helper-only", "direct-and-helper"]
+)
+@pytest.mark.parametrize("widget", [True, False])
+async def test_compiled_child_implicit_helper(config, monkeypatch, direct, widget):
+    from deepagents.backends import StateBackend
+    from deep_agent.aegra import graph, mcp_resource_tools
+    from deep_agent.src import pii
+    from deep_agent.src.cache import model_cache
+    from deep_agent.src.infrastructure import backend, subagents
+
+    config.parent.update(
+        name="orchestrator",
+        tools=[MODEL_TOOL] if direct else [],
+        model="gemini-2.5-flash",
+    )
+    config.child.update(type="compiled", body="Inspect lineage.", description="Analyst")
+    monkeypatch.setattr(graph, "_graph_cache", {})
+    monkeypatch.setattr(graph, "_graph_cache_ts", {})
+    monkeypatch.setattr(settings, "LIFECYCLE_PERSISTENCE_ENABLED", False)
+    monkeypatch.setattr(settings, "MEMORY_ENABLED", False)
+    monkeypatch.setattr(graph, "_ensure_startup", AsyncMock())
+    monkeypatch.setattr(graph, "_active_rule_contents", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pii, "get_scrubber", lambda: None)
+    monkeypatch.setattr(backend, "get_configured_backend", StateBackend)
+    monkeypatch.setattr(mcp_resource_tools, "_get_server_configs", lambda: {})
+    tool = _tool(widget=widget, graph=ATLAN_GRAPH, discovery=True)
+    monkeypatch.setattr(mcp, "get_mcp_tools", AsyncMock(return_value=[tool]))
+
+    def task(name, call_id):
+        return _call(
+            "task", {"subagent_type": name, "description": "Read lineage."}, call_id
+        )
+
+    parent_model = _model(task("analyst", "parent-task"))
+    observed = []
+
+    class ChildModel(ScriptedModel):
+        def _generate(self, messages, *args, **kwargs):
+            last = messages[-1]
+            if isinstance(last, ToolMessage):
+                assert last.status == "success"
+                observed.append(last.tool_call_id)
+            return super()._generate(messages, *args, **kwargs)
+
+    # The built-in helper inherits its caller's model. Sequence these calls to
+    # avoid relying on the scheduling order of concurrent tool invocations.
+    responses = [
+        AIMessage(content="", tool_calls=[task("general-purpose", "child-task")]),
+        AIMessage(content="", tool_calls=[_call(call_id="nested-read")]),
+        AIMessage(content="Helper finished."),
+        AIMessage(content="Analyst finished."),
+    ]
+    if direct:
+        responses.insert(
+            0, AIMessage(content="", tool_calls=[_call(call_id="child-read")])
+        )
+    child_model = ChildModel(responses=responses)
+    monkeypatch.setattr(
+        model_cache, "get_or_create_model_from_spec", lambda *a, **kw: parent_model
+    )
+    monkeypatch.setattr(
+        subagents, "get_or_create_model_from_spec", lambda *a, **kw: child_model
+    )
+
+    root = await graph.agent(SimpleNamespace(user=SimpleNamespace(identity="alice")))
+    state = await root.ainvoke(
+        {"messages": [("user", "show lineage")]},
+        {"configurable": {"thread_id": "nested"}},
+    )
+    expected = ["child-read", "nested-read"] if direct else ["nested-read"]
+    assert observed == [*expected, "child-task"]
+    [outer] = [msg for msg in state["messages"] if isinstance(msg, ToolMessage)]
+    assert outer.tool_call_id == "parent-task" and outer.status == "success"
+    assert outer.content == "Analyst finished."
+    assert "lineage_views" not in state
+    views = (outer.artifact or {}).get("mcp_apps", [])
+    assert [v["toolCallId"] for v in views] == expected
+    assert all(v["result"]["structuredContent"] == ATLAN_GRAPH for v in views)
+
+    for view in views:
+        scope = view["lineageScope"]
+        assert allows_lineage_call(scope, "alice", SERVER, TOOL)
+        assert not allows_lineage_call(scope, "bob", SERVER, TOOL)
+    # The helper's grant must not be promoted to a direct grant by its parent.
+    nested = views[-1]["lineageScope"]
+    config.child["middleware"] = {"excluded_tools": ["task"]}
+    assert not allows_lineage_call(nested, "alice", SERVER, TOOL)
+    if direct:
+        assert allows_lineage_call(views[0]["lineageScope"], "alice", SERVER, TOOL)
+    config.child.pop("middleware")
+    config.child["type"] = "default"
+    assert not allows_lineage_call(nested, "alice", SERVER, TOOL)
+
+
+def test_nested_views_require_the_matching_successful_helper_task():
+    call = _call("task", {"subagent_type": "general-purpose"}, "inner")
+    task = AIMessage(content="", tool_calls=[call])
+    view = {
+        "toolName": TOOL,
+        "toolCallId": "leaf",
+        "result": {"structuredContent": GRAPH},
+    }
+    msg = ToolMessage(
+        name="task",
+        content="ok",
+        tool_call_id="inner",
+        artifact={
+            "mcp_apps": [
+                view,
+                {**view, "result": {"isError": True}},
+                {**view, "toolName": "search"},
+            ]
+        },
+    )
+    hook = LineageMiddleware(subagent="analyst")
+    assert hook.after_agent({"messages": [task, msg]}, None) == {
+        "lineage_views": [view]
+    }
+    for change in (
+        {"name": "other"},
+        {"tool_call_id": "other"},
+        {"status": "error"},
+        {"artifact": None},
+    ):
+        other = msg.model_copy(update=change)
+        assert hook.after_agent({"messages": [task, other]}, None) is None
+    assert hook.after_agent({"messages": [msg]}, None) is None
+
+
 def test_helper_override_uses_reviewed_deepagents_version():
     assert version("deepagents") == "0.7.26", (
         "Recheck _harness_profile_for_model and general-purpose task inheritance "
@@ -613,15 +744,49 @@ def test_helper_override_uses_reviewed_deepagents_version():
 
 def test_failed_delegation_drops_private_views_and_logs_without_payload():
     failed = ToolMessage(content="private error", tool_call_id="child", status="error")
+    other = ToolMessage(content="unrelated", tool_call_id="other")
     command = Command(
-        update={"messages": [failed], "lineage_views": [{"lineageScope": "private"}]}
+        update={
+            "messages": [other, failed],
+            "lineage_views": [{"lineageScope": "private"}],
+        }
     )
     with patch("deep_agent.aegra.lineage.logger.debug") as debug:
         result = _attach_delegated(command, "child")
-    assert result.update == {"messages": [failed]}
+    assert result.update == {"messages": [other, failed]}
     debug.assert_called_once_with(
         "Discarding lineage views from an unsuccessful subagent task"
     )
+
+
+@pytest.mark.parametrize("value", [[], {}, ["old"], [None] * 7 + [42]])
+def test_reject_malformed_saved_grant(config, value):
+    scope = encrypt_secret(json.dumps(value))
+    assert not allows_lineage_call(scope, "alice", SERVER, TOOL)
+
+
+def test_helper_keeps_its_profile_and_skills(config, monkeypatch):
+    from deepagents.profiles.harness import harness_profiles
+
+    profile = HarnessProfile(
+        general_purpose_subagent=GeneralPurposeSubagentProfile(
+            enabled=True, description="Catalog lookup", system_prompt="Trace sources"
+        )
+    )
+    monkeypatch.setattr(
+        harness_profiles, "_harness_profile_for_model", lambda *_: profile
+    )
+    [spec] = with_general_purpose_lineage(
+        None,
+        model=_model(),
+        tools=[_tool()],
+        middleware=[LineageMiddleware()],
+        skills=["/skills/example/"],
+        compiled_parent="analyst",
+    )
+    assert spec["description"] == "Catalog lookup"
+    assert spec["system_prompt"] == "Trace sources"
+    assert spec["skills"] == ["/skills/example/"]
 
 
 async def test_scope_expires_without_refreshing_on_replay_or_key_rotation(

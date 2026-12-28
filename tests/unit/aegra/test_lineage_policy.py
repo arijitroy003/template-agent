@@ -131,3 +131,34 @@ def test_recheck_compiled_child_inheritance_and_policy_changes(deployment):
 def test_invalid_reconfiguration_fails_closed(deployment, bad_config):
     deployment.child.update(bad_config)
     assert not _allowed(SERVER, TOOL, "analyst")
+
+
+def test_nested_helper_rechecks_the_compiled_agents_own_profile(deployment):
+    nested = "/general-purpose/analyst"
+    deployment.child["model"] = {
+        "provider": "openai-compatibility",
+        "name": "vendor:custom",
+    }
+    assert _allowed(SERVER, TOOL, nested)
+    deployment.providers.harness_profiles["vendor"] = HarnessProfileConfig(
+        general_purpose_subagent={"enabled": False}
+    )
+    assert not _allowed(SERVER, TOOL, nested)
+    assert _allowed(SERVER, TOOL, "analyst")
+
+
+@pytest.mark.parametrize(
+    "change", ["parent_server", "child_server", "async", "removed"]
+)
+def test_nested_helper_rechecks_both_agents(deployment, change):
+    nested = "/general-purpose/analyst"
+    assert _allowed(SERVER, TOOL, nested)
+    if change == "parent_server":
+        deployment.parent["mcps"] = ["other"]
+    elif change == "child_server":
+        deployment.child["mcps"] = ["other"]
+    elif change == "async":
+        deployment.child["type"] = "async"
+    else:
+        deployment.child.clear()
+    assert not _allowed(SERVER, TOOL, nested)

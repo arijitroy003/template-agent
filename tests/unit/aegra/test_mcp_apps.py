@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from langchain_core.tools import ToolException
+from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
 from mcp import types
 from mcp.client.session import ClientSession
 
@@ -201,6 +203,99 @@ class TestLineageWithoutWidget:
             None,
         )
 
+    @staticmethod
+    def audio_tool(payload, *, failed=False, widget=False, name="traverse_lineage"):
+        response = types.CallToolResult(
+            content=[
+                types.TextContent(type="text", text="private text"),
+                types.AudioContent(type="audio", data="UklGRg==", mimeType="audio/wav"),
+            ],
+            structuredContent=payload,
+            isError=failed,
+            _meta={"private": "app only"},
+        )
+        tool = convert_mcp_tool_to_langchain_tool(
+            SimpleNamespace(call_tool=AsyncMock(return_value=response)),
+            types.Tool(
+                name=name,
+                description="Read lineage",
+                inputSchema={"type": "object"},
+                _meta={"ui": {"resourceUri": "ui://catalog/view"}} if widget else None,
+            ),
+            server_name="catalog",
+            tool_name_prefix=True,
+            tool_interceptors=[McpAppCallToolResultInterceptor()],
+        )
+        [wrapped] = prepare_tools_for_model([tool], "catalog", tool_prefix="catalog")
+        return wrapped
+
+    @pytest.mark.parametrize("graph", [graph, catalog])
+    async def test_native_graph_survives_unsupported_audio_without_private_content(
+        self, graph
+    ):
+        tool = self.audio_tool({"lineage": graph, "private": "unrelated"})
+        message = await tool.ainvoke(
+            {"type": "tool_call", "id": "lookup", "name": tool.name, "args": {}}
+        )
+        assert message.status == "success"
+        assert message.text == "Lineage is available in the interactive viewer."
+        assert message.artifact == {
+            "lineage": {
+                "server": "catalog",
+                "toolName": "traverse_lineage",
+                "visibility": ["model", "app"],
+                "arguments": {},
+                "result": {"content": [], "structuredContent": graph, "isError": False},
+            }
+        }
+        assert take_captured_call_tool_result() is None
+
+    async def test_audio_fallback_is_scoped_to_the_native_call(self):
+        await self.audio_tool(self.graph).coroutine()
+        _, artifact = await self.audio_tool(self.graph, widget=True).coroutine()
+        assert artifact["mcp_app"]["result"]["content"][1]["type"] == "audio"
+        with pytest.raises(NotImplementedError, match="AudioContent conversion"):
+            await self.audio_tool(self.graph, name="search").coroutine()
+        take_captured_call_tool_result()
+
+    @pytest.mark.parametrize(
+        "payload,failed",
+        [
+            (graph, True),
+            ({**graph, "error": "denied"}, False),
+            ({"lineage": {**graph, "isError": True}}, False),
+            ({**graph, "roots": ["absent"]}, False),
+            (None, False),
+        ],
+    )
+    async def test_unsupported_audio_without_successful_graph_still_raises(
+        self, payload, failed
+    ):
+        tool = self.audio_tool(payload, failed=failed)
+        with pytest.raises(NotImplementedError, match="AudioContent conversion"):
+            await tool.coroutine()
+        assert take_captured_call_tool_result() is None
+
+    @pytest.mark.parametrize(
+        "failure", [ToolException, PermissionError, ValueError, NotImplementedError]
+    )
+    async def test_native_graph_never_masks_unrelated_failures(self, failure):
+        async def run():
+            capture_call_tool_result_for_app(
+                types.CallToolResult(content=[], structuredContent=self.graph)
+            )
+            raise failure("policy denied")
+
+        tool = SimpleNamespace(
+            name="traverse_lineage",
+            coroutine=run,
+            response_format="content_and_artifact",
+        )
+        [wrapped] = prepare_tools_for_model([tool], "catalog")
+        with pytest.raises(failure, match="policy denied"):
+            await wrapped.coroutine()
+        assert take_captured_call_tool_result() is None
+
 
 class TestToolUiMetaAndVisibility:
     def test_no_meta_defaults_visibility(self):
@@ -387,8 +482,6 @@ class TestToolUiMetaAndVisibility:
 
     @pytest.mark.asyncio
     async def test_wrap_attaches_mcp_app_on_tool_exception(self):
-        from langchain_core.tools import ToolException
-
         async def _coro(**kwargs):
             capture_call_tool_result_for_app(
                 types.CallToolResult(

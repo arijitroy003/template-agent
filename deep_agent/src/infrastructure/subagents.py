@@ -561,6 +561,7 @@ def _build_compiled_subagent(
     """
     from deepagents import create_deep_agent
 
+    from deep_agent.aegra.lineage import with_general_purpose_lineage
     from deep_agent.src.infrastructure.backend import get_configured_backend
 
     if not agent_cfg.get("model"):
@@ -610,6 +611,17 @@ def _build_compiled_subagent(
     )
     if middleware:
         create_kwargs["middleware"] = middleware
+
+    helper = with_general_purpose_lineage(
+        None,
+        model=create_kwargs["model"],
+        tools=resolved_tools,
+        middleware=middleware or [],
+        skills=create_kwargs["skills"],
+        compiled_parent=name,
+    )
+    if helper:
+        create_kwargs["subagents"] = helper
 
     _inner = create_deep_agent(**create_kwargs)
 

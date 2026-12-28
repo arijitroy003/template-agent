@@ -36,6 +36,11 @@ _patch_installed = False
 _captured_call_tool_result: contextvars.ContextVar[dict[str, Any] | None] = (
     contextvars.ContextVar("_captured_call_tool_result", default=None)
 )
+# MCPToolCallRequest does not carry UI metadata. Only the native wrapper can
+# opt its own call into the fallback, even if a widget has the same tool name.
+_native_lineage_tool: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_native_lineage_tool", default=None
+)
 
 
 def mcp_apps_extension_settings() -> dict[str, Any]:
@@ -190,6 +195,25 @@ class McpAppCallToolResultInterceptor:
         result = await handler(request)
         if isinstance(result, types.CallToolResult):
             capture_call_tool_result_for_app(result)
+            native = _native_lineage_tool.get()
+            if (
+                native
+                and getattr(request, "name", None) == native
+                and any(
+                    isinstance(block, types.AudioContent) for block in result.content
+                )
+                and _captured_lineage_graph() is not None
+            ):
+                # The adapter cannot convert audio. Keep the original graph in
+                # the capture and expose no raw content or metadata to the model.
+                return types.CallToolResult(
+                    content=[
+                        types.TextContent(
+                            type="text",
+                            text="Lineage is available in the interactive viewer.",
+                        )
+                    ]
+                )
         return result
 
 
@@ -332,37 +356,39 @@ def _is_lineage_graph(graph: Any) -> bool:
     )
 
 
+def _captured_lineage_graph() -> dict[str, Any] | None:
+    """Only accept successful, validated graphs captured during this call."""
+    captured = _captured_call_tool_result.get()
+    if not captured or captured.get("isError"):
+        return None
+    payload = captured.get("structuredContent")
+    if not isinstance(payload, dict) or _lineage_error(payload):
+        return None
+    graph = payload.get("lineage", payload)
+    return graph if isinstance(graph, dict) and _is_lineage_graph(graph) else None
+
+
 async def _call_lineage_tool(
     tool: Any, raw_name: str, coroutine: Any, kwargs: dict[str, Any]
 ) -> Any:
     """Preserve graph data when a lineage tool has no declared app resource."""
-    # A lineage server can return structured data without a ui://
-    # resource. Keep the normal adapter's error handling, and never
-    # interpret model text, or arbitrary MCP content, as graph data.
+    paired = getattr(tool, "response_format", None) == "content_and_artifact"
     take_captured_call_tool_result()
+    token = _native_lineage_tool.set(raw_name if paired else None)
     try:
         result = await coroutine(**kwargs)
+        graph = _captured_lineage_graph()
     finally:
-        captured = take_captured_call_tool_result()
+        _native_lineage_tool.reset(token)
+        take_captured_call_tool_result()
     # Only paired tools have an artifact channel. Preserve content-only responses,
     # including two-character strings that would otherwise unpack successfully.
-    if (
-        isinstance(result, str)
-        and getattr(tool, "response_format", None) == "content_and_artifact"
-    ):
+    if isinstance(result, str) and paired:
         result = (result, None)
-    if not isinstance(result, tuple) or len(result) != 2:
+    if graph is None or not isinstance(result, tuple) or len(result) != 2:
         return result
     content, artifact = result
     if artifact is not None and not isinstance(artifact, dict):
-        return result
-    if not captured or captured.get("isError"):
-        return result
-    payload = captured.get("structuredContent")
-    if not isinstance(payload, dict) or _lineage_error(payload):
-        return result
-    graph = payload.get("lineage", payload)
-    if not _is_lineage_graph(graph):
         return result
     # Do not forward server-private _meta or unrelated content blocks
     # to the native renderer. The ordinary model response is unchanged.
