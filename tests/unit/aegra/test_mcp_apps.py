@@ -254,8 +254,9 @@ class TestLineageWithoutWidget:
         await self.audio_tool(self.graph).coroutine()
         _, artifact = await self.audio_tool(self.graph, widget=True).coroutine()
         assert artifact["mcp_app"]["result"]["content"][1]["type"] == "audio"
+        search = self.audio_tool(self.graph, name="search")
         with pytest.raises(NotImplementedError, match="AudioContent conversion"):
-            await self.audio_tool(self.graph, name="search").coroutine()
+            await search.coroutine()
         take_captured_call_tool_result()
 
     @pytest.mark.parametrize(

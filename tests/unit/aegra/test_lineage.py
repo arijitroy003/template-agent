@@ -729,6 +729,7 @@ def test_nested_views_require_the_matching_successful_helper_task():
         {"tool_call_id": "other"},
         {"status": "error"},
         {"artifact": None},
+        {"artifact": {"mcp_apps": "malformed"}},
     ):
         other = msg.model_copy(update=change)
         assert hook.after_agent({"messages": [task, other]}, None) is None

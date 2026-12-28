@@ -362,6 +362,22 @@ def _helper_calls(messages: list[Any]) -> set[str]:
     }
 
 
+def _message_views(message: ToolMessage, helpers: set[str]) -> list[dict[str, Any]]:
+    """Preserve the original call IDs and grants, including nested reads."""
+    artifact = message.artifact
+    if not isinstance(artifact, dict):
+        return []
+    if message.name == "task" and message.tool_call_id in helpers:
+        nested = artifact.get("mcp_apps")
+        return (
+            list(filter(_successful_view, nested)) if isinstance(nested, list) else []
+        )
+    view = artifact.get("mcp_app") or artifact.get("lineage")
+    if _successful_view(view) and view["toolCallId"] == message.tool_call_id:
+        return [view]
+    return []
+
+
 class LineageMiddleware(LineageHistoryMiddleware):
     """Keep graphs on ToolMessage.artifact, separate from the assistant's text."""
 
@@ -409,21 +425,8 @@ class LineageMiddleware(LineageHistoryMiddleware):
         views: list[dict[str, Any]] = []
         helpers = _helper_calls(state["messages"])
         for message in state["messages"]:
-            if not isinstance(message, ToolMessage) or message.status != "success":
-                continue
-            artifact = message.artifact
-            if not isinstance(artifact, dict):
-                continue
-            if message.name == "task" and message.tool_call_id in helpers:
-                # Preserve the helper's original call IDs and grants. Never
-                # reissue them as direct reads by the compiled agent.
-                nested = artifact.get("mcp_apps")
-                if isinstance(nested, list):
-                    views.extend(filter(_successful_view, nested))
-                continue
-            view = artifact.get("mcp_app") or artifact.get("lineage")
-            if _successful_view(view) and view["toolCallId"] == message.tool_call_id:
-                views.append(view)
+            if isinstance(message, ToolMessage) and message.status == "success":
+                views.extend(_message_views(message, helpers))
         return {"lineage_views": views} if views else None
 
 
