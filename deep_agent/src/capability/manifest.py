@@ -61,6 +61,13 @@ class CapabilityManifest:
         )
 
 
+def grants_all_mcp_tools(
+    tool_names: list[str] | None, mcp_server_names: list[str] | None
+) -> bool:
+    """Only omitted tool lists grant all tools on the declared servers."""
+    return tool_names is None and bool(mcp_server_names)
+
+
 def resolve_capability_manifest(
     tool_names: list[str] | None,
     available_tools: list[Any],
@@ -132,7 +139,8 @@ def resolve_capability_manifest(
 
     # Explicit empty list (tools: []) → no tools; only omitted field gets
     # the implicit-all-mcp fallback.
-    if tool_names is None and mcp_server_names and available_tools:
+    mcp_server_names = mcp_server_names or []
+    if grants_all_mcp_tools(tool_names, mcp_server_names) and available_tools:
         logger.info(
             "capability_implicit_grant",
             agent=agent_name,

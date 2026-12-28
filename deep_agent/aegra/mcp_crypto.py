@@ -62,11 +62,12 @@ def encrypt_secret(plaintext: str | None) -> str | None:
     return cast(str, _get_fernet_primary().encrypt(plaintext.encode()).decode())
 
 
-def decrypt_secret(ciphertext: str | None) -> str | None:
+def decrypt_secret(ciphertext: str | None, *, ttl: int | None = None) -> str | None:
     """Decrypt a value previously stored by :func:`encrypt_secret`.
 
     Tries ``MCP_TOKEN_ENCRYPTION_KEY`` first, then ``MCP_TOKEN_ENCRYPTION_KEY_PREVIOUS``
-    when set, so ciphertext can be read during key rotation.
+    when set, so ciphertext can be read during key rotation. Optional ``ttl``
+    limits the age in seconds for short-lived grants, including on the old key.
     """
     if ciphertext is None:
         return None
@@ -79,9 +80,10 @@ def decrypt_secret(ciphertext: str | None) -> str | None:
     last_exc: InvalidToken | None = None
     for fernet in keys:
         try:
-            return cast(str, fernet.decrypt(ciphertext.encode()).decode())
+            return cast(str, fernet.decrypt(ciphertext.encode(), ttl=ttl).decode())
         except InvalidToken as exc:
             last_exc = exc
 
-    logger.error("Failed to decrypt MCP secret — key mismatch or corrupt data")
+    if ttl is None:
+        logger.error("Failed to decrypt MCP secret — key mismatch or corrupt data")
     raise RuntimeError("MCP token decryption failed") from last_exc

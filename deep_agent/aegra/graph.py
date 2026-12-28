@@ -300,6 +300,7 @@ async def agent(runtime: ServerRuntime) -> Any:
         wrap_mcp_tools_for_auth,
     )
     from deep_agent.src.agent.config import agent_config
+    from deep_agent.src.agent.config.tool_policy import resolve_tool_policy
     from deep_agent.src.infrastructure.async_tasks import build_async_middleware
     from deep_agent.src.infrastructure.backend import get_configured_backend
     from deep_agent.src.infrastructure.providers import (
@@ -325,11 +326,11 @@ async def agent(runtime: ServerRuntime) -> Any:
     set_mcp_auth_context(sso_token, refresh_token, user_identity)
     orchestrator_cfg = agent_config.get_orchestrator_config()
     agent_name = orchestrator_cfg.get("name", "orchestrator")
-    orch_model_raw = orchestrator_cfg.get("model", "gemini-3.1-pro-preview")
+    policy = resolve_tool_policy(orchestrator_cfg)
     system_prompt = orchestrator_cfg.get("body", "")
     skill_paths = orchestrator_cfg.get("skill_paths", [])
-    tool_names = orchestrator_cfg.get("tools")
-    mcp_server_names = orchestrator_cfg.get("mcps", [])
+    tool_names = policy.tools
+    mcp_server_names = policy.mcps
 
     # Resolve the personalization user ID to match what the BFF proxy
     # sends as X-User-ID (preferred_username from JWT, not sub UUID).
@@ -370,10 +371,9 @@ async def agent(runtime: ServerRuntime) -> Any:
             )
 
     # Parse orchestrator model to support provider
-    from deep_agent.src.agent.config.model import parse_model_config
     from deep_agent.src.cache.model_cache import get_or_create_model_from_spec
 
-    orch_spec = parse_model_config(orch_model_raw)
+    orch_spec = policy.model
     model_name = orch_spec.name  # For logging and cache key
 
     model_params = agent_config.get_model_params(orch_spec.name, orch_spec.provider)
@@ -398,7 +398,7 @@ async def agent(runtime: ServerRuntime) -> Any:
         location=orch_location,
     )
 
-    providers_config = agent_config.get_providers_config()
+    providers_config = policy.providers
     register_profiles_from_config(providers_config)
 
     mcp_tools = await get_mcp_tools(
@@ -452,10 +452,7 @@ async def agent(runtime: ServerRuntime) -> Any:
         resolve_memory_param,
     )
 
-    middleware_overrides = orchestrator_cfg.get("middleware")
-    resolved_mw = agent_config.resolve_agent_middleware(
-        model_name, middleware_overrides
-    )
+    resolved_mw = policy.middleware
 
     user_memory_enabled = settings.MEMORY_ENABLED
     if settings.MEMORY_ENABLED and personalization_uid:

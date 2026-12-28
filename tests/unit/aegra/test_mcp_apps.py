@@ -100,6 +100,108 @@ def _tool_with_meta(name: str, meta: dict | None = None) -> SimpleNamespace:
     return SimpleNamespace(name=name, metadata=metadata)
 
 
+class TestLineageWithoutWidget:
+    graph = {
+        "direction": "DOWNSTREAM",
+        "roots": ["a"],
+        "nodes": [{"guid": "a", "name": "Orders"}, {"guid": "b", "name": "Report"}],
+        "edges": [{"source": "a", "target": "b"}],
+    }
+    catalog = {
+        "direction": "BOTH",
+        "base_entity_guid": ["a", "b"],
+        "guid_entity_map": {
+            "a": {"attributes": {"name": "Orders"}},
+            "b": {"displayText": "Report"},
+            "c": {"name": "Events"},
+        },
+        "relations": [{"from_entity_id": "a", "to_entity_id": "b"}],
+    }
+
+    @staticmethod
+    async def invoke(graph, result, **settings):
+        async def run():
+            capture_call_tool_result_for_app(
+                types.CallToolResult(content=[], structuredContent=graph)
+            )
+            return result
+
+        tool = SimpleNamespace(name="traverse_lineage", coroutine=run, **settings)
+        [wrapped] = prepare_tools_for_model([tool], "catalog")
+        return await wrapped.coroutine()
+
+    @pytest.mark.parametrize(
+        "patch",
+        [
+            {"direction": "unknown"},
+            {"direction": []},
+            {"roots": []},
+            {"roots": [["a"]]},
+            {"roots": ["missing"]},
+            {"roots": "a"},
+            {"nodes": None},
+            {"nodes": [None]},
+            {"nodes": [{"guid": " ", "name": "Orders"}]},
+            {"nodes": [{"guid": "a", "name": " "}]},
+            {"nodes": [*graph["nodes"], {"guid": " a ", "name": "Duplicate"}]},
+            {"edges": [None]},
+            {"edges": [{"source": "missing", "target": "a"}]},
+            {"edges": [{"source": "a", "target": []}]},
+            {"guid_entity_map": {}},
+            {
+                **catalog,
+                "guid_entity_map": {
+                    **catalog["guid_entity_map"],
+                    "a": {"guid": "other", "name": "X"},
+                },
+            },
+            {**catalog, "guid_entity_map": {**catalog["guid_entity_map"], "c": {}}},
+        ],
+    )
+    async def test_unusable_graph_preserves_ordinary_result(self, patch):
+        result = ("still readable", {"existing": True})
+        assert await self.invoke({**self.graph, **patch}, result) is result
+
+    @pytest.mark.parametrize(
+        "graph",
+        [
+            graph,
+            {**graph, "direction": "UPSTREAM", "edges": []},
+            {**graph, "edges": [{"source": " a ", "target": "b"}]},
+            catalog,
+        ],
+    )
+    async def test_supported_graph_keeps_existing_artifact(self, graph):
+        result = ("ok", {"existing": True})
+        content, artifact = await self.invoke({"lineage": graph}, result)
+        assert content == "ok"
+        assert artifact["existing"] is True
+        assert artifact["lineage"]["result"]["structuredContent"] == graph
+        assert result[1] == {"existing": True}
+
+    @pytest.mark.parametrize(
+        "result", ["done", "ok", ["a", "b"], ("ok",), ("ok", "opaque artifact")]
+    )
+    async def test_non_standard_result_is_preserved(self, result):
+        assert await self.invoke(self.graph, result) is result
+        assert take_captured_call_tool_result() is None
+
+    async def test_plain_text_for_content_and_artifact_tool(self):
+        content, artifact = await self.invoke(
+            self.graph, "success", response_format="content_and_artifact"
+        )
+        assert content == "success"
+        assert artifact["lineage"]["result"]["structuredContent"] == self.graph
+
+    async def test_text_only_without_graph_has_no_artifact(self):
+        assert await self.invoke(
+            None, "ok", response_format="content_and_artifact"
+        ) == (
+            "ok",
+            None,
+        )
+
+
 class TestToolUiMetaAndVisibility:
     def test_no_meta_defaults_visibility(self):
         tool = _tool_with_meta("plain")

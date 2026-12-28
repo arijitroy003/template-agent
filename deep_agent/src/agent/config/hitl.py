@@ -72,6 +72,13 @@ def _is_non_memory_path(req: Any) -> bool:
     return not path.startswith(_MEMORY_PATH_PREFIX)
 
 
+def approval_tools(config: HumanApprovalConfig, names: set[str]) -> set[str]:
+    """Return names requiring an in-graph interrupt, including conditional ones."""
+    if not config.enabled or config.mode == "none":
+        return set()
+    return names.difference(config.exclude)
+
+
 def build_interrupt_on(
     config: HumanApprovalConfig,
     tools: list[Any],
@@ -90,10 +97,6 @@ def build_interrupt_on(
         Returns ``{}`` when the feature is disabled or ``mode`` is
         ``"none"``.
     """
-    if not config.enabled or config.mode == "none":
-        logger.debug("HITL disabled (enabled=%s, mode=%s)", config.enabled, config.mode)
-        return {}
-
     exclude = set(config.exclude)
 
     # Explicit / MCP tools passed by the caller
@@ -104,9 +107,7 @@ def build_interrupt_on(
     all_names = explicit_names | _DEEPAGENTS_BUILTIN_TOOLS
 
     interrupt_on: dict[str, Any] = {}
-    for name in all_names:
-        if name in exclude:
-            continue
+    for name in approval_tools(config, all_names):
         if name in _MEMORY_FILE_TOOLS:
             interrupt_on[name] = {
                 "allowed_decisions": ["approve", "edit", "reject", "respond"],
@@ -126,7 +127,7 @@ def build_interrupt_on(
         )
     else:
         logger.debug(
-            "HITL enabled but all tools excluded (explicit=%d, builtins=%d, exclude=%s)",
+            "No HITL tools require approval (explicit=%d, builtins=%d, exclude=%s)",
             len(explicit_names),
             len(_DEEPAGENTS_BUILTIN_TOOLS),
             exclude,

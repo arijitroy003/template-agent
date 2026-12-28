@@ -1,8 +1,10 @@
 """Exercise real MCP adapters, task delegation and checkpoints without a live LLM."""
 
+import os
 from contextlib import asynccontextmanager
+from importlib.metadata import version
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from cryptography.fernet import Fernet
@@ -13,6 +15,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import ToolException
 from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 from mcp import types
 
 from deep_agent.aegra import mcp, mcp_host, mcp_routes
@@ -20,6 +23,7 @@ from deep_agent.aegra.graph import _graph_fingerprint
 from deep_agent.aegra.lineage import (
     LineageHistoryMiddleware,
     LineageMiddleware,
+    _attach_delegated,
     allows_lineage_call,
     has_lineage_tools,
     with_general_purpose_lineage,
@@ -33,7 +37,7 @@ from deep_agent.aegra.mcp_crypto import reset_mcp_crypto_cache
 from deep_agent.aegra.mcp_tool_auth import wrap_mcp_tools_for_auth
 from deep_agent.aegra.serialization import deserialize_message, serialize_message
 from deep_agent.src.agent.config import agent_config
-from deep_agent.src.agent.config.middleware import ProfileConfig
+from deep_agent.src.agent.config.providers import HarnessProfileConfig
 from deep_agent.src.audit import middleware as audit
 from deep_agent.src.audit.emitter import _scrub_details
 from deep_agent.src.capability import enforce_capability, resolve_capability_manifest
@@ -554,23 +558,25 @@ async def test_generated_helper_inherits_parent_permissions(
         assert view["result"]["structuredContent"] == GRAPH
         scope = view["lineageScope"]
         assert allows_lineage_call(scope, "alice", SERVER, TOOL)
-        policy = agent_config.get_middleware_config()
-        monkeypatch.setattr(agent_config, "get_middleware_config", lambda: policy)
+        policy = agent_config.get_providers_config()
+        monkeypatch.setattr(agent_config, "get_providers_config", lambda: policy)
         for key in (
             "openai",
             "openai:catalog-model",
             "openai-compatibility:catalog-model",
         ):
             for profile in (
-                ProfileConfig(general_purpose_subagent={"enabled": False}),
-                ProfileConfig(general_purpose_subagent={"enabled": "false"}),
-                ProfileConfig(general_purpose_subagent={"enabled": 0}),
-                ProfileConfig(excluded_tools=["task"]),
-                ProfileConfig(excluded_tools=[MODEL_TOOL]),
-                ProfileConfig(excluded_middleware=["UnsupportedContentMiddleware"]),
+                HarnessProfileConfig(general_purpose_subagent={"enabled": False}),
+                HarnessProfileConfig(general_purpose_subagent={"enabled": "false"}),
+                HarnessProfileConfig(general_purpose_subagent={"enabled": 0}),
+                HarnessProfileConfig(excluded_tools=["task"]),
+                HarnessProfileConfig(excluded_tools=[MODEL_TOOL]),
+                HarnessProfileConfig(
+                    excluded_middleware=["UnsupportedContentMiddleware"]
+                ),
             ):
                 with monkeypatch.context() as changes:
-                    changes.setitem(policy.profiles, key, profile)
+                    changes.setitem(policy.harness_profiles, key, profile)
                     assert not allows_lineage_call(scope, "alice", SERVER, TOOL)
         assert allows_lineage_call(scope, "alice", SERVER, TOOL)
         config.parent["tools"] = []
@@ -596,6 +602,50 @@ def test_incompatible_helper_keeps_stock_graph(config, monkeypatch, disabled):
     subagents = with_general_purpose_lineage(None, **args)
     assert subagents is None
     assert create_deep_agent(subagents=subagents, **args)
+
+
+def test_helper_override_uses_reviewed_deepagents_version():
+    assert version("deepagents") == "0.7.26", (
+        "Recheck _harness_profile_for_model and general-purpose task inheritance "
+        "before updating the DeepAgents pin."
+    )
+
+
+def test_failed_delegation_drops_private_views_and_logs_without_payload():
+    failed = ToolMessage(content="private error", tool_call_id="child", status="error")
+    command = Command(
+        update={"messages": [failed], "lineage_views": [{"lineageScope": "private"}]}
+    )
+    with patch("deep_agent.aegra.lineage.logger.debug") as debug:
+        result = _attach_delegated(command, "child")
+    assert result.update == {"messages": [failed]}
+    debug.assert_called_once_with(
+        "Discarding lineage views from an unsuccessful subagent task"
+    )
+
+
+async def test_scope_expires_without_refreshing_on_replay_or_key_rotation(
+    config, monkeypatch
+):
+    issued = 1_800_000_000
+    with patch("time.time", return_value=issued):
+        message = await _direct()
+    snapshot = serialize_message(message)
+    scope = message.artifact["lineage"]["lineageScope"]
+    with patch("time.time", return_value=issued + 4 * 3600 - 1):
+        assert allows_lineage_call(scope, "alice", SERVER, TOOL)
+
+    monkeypatch.setenv(
+        "MCP_TOKEN_ENCRYPTION_KEY_PREVIOUS", os.environ["MCP_TOKEN_ENCRYPTION_KEY"]
+    )
+    monkeypatch.setenv("MCP_TOKEN_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    reset_mcp_crypto_cache()
+    with patch("time.time", return_value=issued + 4 * 3600 + 1):
+        saved = deserialize_message(snapshot).artifact["lineage"]
+        assert saved["lineageScope"] == scope
+        assert not allows_lineage_call(scope, "alice", SERVER, TOOL)
+        renewed = (await _direct()).artifact["lineage"]["lineageScope"]
+        assert allows_lineage_call(renewed, "alice", SERVER, TOOL)
 
 
 async def test_proxy_rechecks_current_user_server_and_permissions(config, monkeypatch):

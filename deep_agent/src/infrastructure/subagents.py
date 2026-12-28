@@ -31,6 +31,7 @@ from deep_agent.src.agent.config.model import (
     parse_model_config,
 )
 from deep_agent.src.agent.config.resolver import to_virtual_skill_paths
+from deep_agent.src.agent.config.tool_policy import DEFAULT_AGENT_MODEL
 from deep_agent.src.cache.model_cache import get_or_create_model_from_spec
 from deep_agent.src.exceptions import LLMError, SubAgentError
 from deep_agent.src.infrastructure.middleware import (
@@ -89,7 +90,7 @@ def load_subagents(
     subagents_list: list[Any] = []
 
     for name, agent_cfg in all_subagent_configs.items():
-        _inherit_from_orchestrator(agent_cfg, orchestrator_cfg, name)
+        agent_cfg = resolve_subagent_config(agent_cfg, orchestrator_cfg, name)
         try:
             sa = _build_single_subagent(name, agent_cfg, tools)
             subagents_list.append(sa)
@@ -104,24 +105,22 @@ def load_subagents(
     return subagents_list
 
 
-_DEFAULT_FALLBACK_MODEL = "gemini-3.1-pro-preview"
-
-
-def _inherit_from_orchestrator(
+def resolve_subagent_config(
     agent_cfg: dict[str, Any],
     orchestrator_cfg: dict[str, Any],
     name: str,
-) -> None:
-    """Fill in missing model/mcps from the parent orchestrator config.
+) -> dict[str, Any]:
+    """Apply orchestrator defaults without modifying the loaded configuration.
 
-    Mutates *agent_cfg* in place. Model inheritance follows these rules:
+    Model inheritance follows these rules:
     1. If subagent has no model → use orchestrator model (no fallback)
     2. If subagent has model but no fallback → use orchestrator model as fallback
     3. If subagent has model with fallback → keep as-is
 
-    Falls back to _DEFAULT_FALLBACK_MODEL when neither the subagent nor the
+    Falls back to DEFAULT_AGENT_MODEL when neither the subagent nor the
     orchestrator specifies a model.
     """
+    agent_cfg = dict(agent_cfg)
     parent_model = orchestrator_cfg.get("model")
     subagent_model = agent_cfg.get("model")
 
@@ -139,9 +138,9 @@ def _inherit_from_orchestrator(
                 "Subagent '%s' has no model and orchestrator has no model — "
                 "falling back to default: %s",
                 name,
-                _DEFAULT_FALLBACK_MODEL,
+                DEFAULT_AGENT_MODEL,
             )
-            agent_cfg["model"] = _DEFAULT_FALLBACK_MODEL
+            agent_cfg["model"] = DEFAULT_AGENT_MODEL
     elif parent_model:
         # Case 2 & 3: Subagent has model → inject orchestrator as fallback if missing
         agent_cfg["model"] = _inject_fallback_if_missing(
@@ -162,6 +161,7 @@ def _inherit_from_orchestrator(
         parent_resources = orchestrator_cfg.get("resources")
         if parent_resources is not None:
             agent_cfg["resources"] = list(parent_resources)
+    return agent_cfg
 
 
 def _normalize_model_to_dict(

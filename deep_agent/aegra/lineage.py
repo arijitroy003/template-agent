@@ -15,12 +15,17 @@ from langgraph.types import Command, TracePolicy, omit_payload
 from deep_agent.aegra.mcp_apps import LINEAGE_TOOLS, extract_mcp_app_from_message
 from deep_agent.aegra.mcp_crypto import decrypt_secret, encrypt_secret
 from deep_agent.src.agent.config import agent_config
-from deep_agent.src.agent.config.model import ModelSpec, Provider, parse_model_config
-from deep_agent.src.agent.config.providers import GeneralPurposeSubagentConfig
+from deep_agent.src.agent.config.hitl import approval_tools
+from deep_agent.src.agent.config.model import ModelSpec, Provider
+from deep_agent.src.agent.config.tool_policy import AgentToolPolicy, resolve_tool_policy
 from deep_agent.src.agent.llm import CLAUDE_MODELS
 from deep_agent.src.audit.middleware import AuditMiddleware
 from deep_agent.src.opa.config import is_opa_enabled
 from deep_agent.src.settings import settings
+from deep_agent.utils.pylogger import get_python_logger
+
+logger = get_python_logger()
+_SCOPE_TTL_SECONDS = 4 * 60 * 60
 
 # A leading slash cannot be the filename of a configured subagent. Switching
 # between the generated helper and a configured one must invalidate old grants.
@@ -75,55 +80,37 @@ def _traversal_origin(
     origin = children.get(child)
     if not origin or origin.get("type") == "async":
         return None
-    servers = origin.get("mcps") or servers
+    from deep_agent.src.infrastructure.subagents import resolve_subagent_config
+
+    origin = resolve_subagent_config(origin, parent, child)
+    servers = origin.get("mcps") or []
     if servers and server not in servers:
         return None
     return origin
 
 
-def _profiles_allow(spec: ModelSpec, required: set[str], implicit: bool) -> bool:
-    """Enforce tool and built-in helper exclusions across all model profiles."""
-    profiles = agent_config.get_middleware_config().profiles
-    for key in _profile_keys(spec):
-        profile = profiles.get(key)
+def _middleware_allows(
+    policy: AgentToolPolicy, required: set[str], implicit: bool
+) -> bool:
+    """A stateless read cannot handle an interrupt or pick a fallback profile."""
+    if required.intersection(policy.middleware.blocked_tools):
+        return False
+    if approval_tools(policy.middleware.human_approval, required):
+        return False
+    # Use the graph's typed profile registry. Without a live model, enforce
+    # every possible alias and fallback, even if only one will run.
+    for key in _profile_keys(policy.model):
+        profile = policy.providers.harness_profiles.get(key)
         if not profile:
             continue
         if required.intersection(profile.excluded_tools):
             return False
         if implicit and (
-            not GeneralPurposeSubagentConfig.model_validate(
-                profile.general_purpose_subagent
-            ).enabled
+            not profile.general_purpose_subagent.enabled
             or set(profile.excluded_middleware) - _GP_SHARED_HOOKS
         ):
             return False
     return True
-
-
-def _middleware_allows(
-    parent: dict[str, Any], cfg: dict[str, Any], required: set[str], implicit: bool
-) -> bool:
-    """Resolve the same parent and child overrides as the graph."""
-    model = cfg.get("model") or parent.get("model", "gemini-3.1-pro-preview")
-    try:
-        spec = parse_model_config(model)
-    except (TypeError, ValueError):
-        return False
-    overrides = {**(parent.get("middleware") or {}), **(cfg.get("middleware") or {})}
-    policy = agent_config.resolve_agent_middleware(spec.name, overrides)
-    if required.intersection(policy.blocked_tools):
-        return False
-    if not _profiles_allow(spec, required, implicit):
-        return False
-
-    # The stateless proxy cannot mediate an approval interrupt. In that
-    # case, further traversal must go back through an ordinary chat turn.
-    approval = policy.human_approval
-    return not (
-        approval.enabled
-        and approval.mode != "none"
-        and not required.issubset(approval.exclude)
-    )
 
 
 def _allowed(server: str, tool: str, child: str | None) -> bool:
@@ -140,22 +127,24 @@ def _allowed(server: str, tool: str, child: str | None) -> bool:
     prefix = entry.get("tool_prefix")
     name = f"{prefix}_{tool}" if prefix else tool
     parent = agent_config.get_orchestrator_config()
-    origin = _traversal_origin(parent, child, server)
-    if origin is None or not _tool_available(parent, origin, name):
+    try:
+        origin = _traversal_origin(parent, child, server)
+        if origin is None:
+            return False
+        policy = resolve_tool_policy(parent)
+        source = policy
+        if origin is not parent:
+            source = resolve_tool_policy(
+                origin, parent_middleware=parent.get("middleware")
+            )
+    except (TypeError, ValueError):
+        return False
+    if not source.declares_tool(name):
         return False
     required = {name, "task"} if child else {name}
-    implicit = child == _IMPLICIT_GP
-    if not _middleware_allows(parent, parent, required, implicit):
+    if not _middleware_allows(policy, required, child == _IMPLICIT_GP):
         return False
-    return origin is parent or _middleware_allows(parent, origin, {name}, implicit)
-
-
-def _tool_available(parent: dict[str, Any], origin: dict[str, Any], name: str) -> bool:
-    """Without an explicit tool list, require a configured or inherited server."""
-    tools = origin.get("tools")
-    if tools is None:
-        return bool(origin.get("mcps") or parent.get("mcps"))
-    return name in tools
+    return source is policy or _middleware_allows(source, {name}, False)
 
 
 def _general_purpose_middleware(middleware: list[Any]) -> list[Any]:
@@ -261,7 +250,7 @@ def allows_lineage_call(scope: Any, user: str, server: str, tool: str) -> bool:
     if not isinstance(scope, str) or not scope or not user:
         return False
     try:
-        fields = json.loads(decrypt_secret(scope) or "null")
+        fields = json.loads(decrypt_secret(scope, ttl=_SCOPE_TTL_SECONDS) or "null")
     except (ValueError, RuntimeError):
         return False
     if not isinstance(fields, list) or len(fields) != 8:
@@ -408,12 +397,11 @@ def _attach_delegated(command: Command[Any], task_id: str) -> Command[Any]:
     views = update.pop("lineage_views")
     messages = list(update.get("messages") or [])
     for index, message in enumerate(messages):
-        if (
-            isinstance(message, ToolMessage)
-            and message.tool_call_id == task_id
-            and message.status == "success"
-            and views
-        ):
+        if not isinstance(message, ToolMessage) or message.tool_call_id != task_id:
+            continue
+        if message.status != "success":
+            logger.debug("Discarding lineage views from an unsuccessful subagent task")
+        elif views:
             artifact = {**(message.artifact or {}), "mcp_apps": views}
             messages[index] = message.model_copy(update={"artifact": artifact})
     return replace(command, update={**update, "messages": messages})

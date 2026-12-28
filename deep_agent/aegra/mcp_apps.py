@@ -269,34 +269,66 @@ def extract_mcp_app_from_message(msg: Any) -> dict[str, Any] | None:
     return None
 
 
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _entity_name(entity: dict[str, Any]) -> str:
+    attributes = entity.get("attributes")
+    return (
+        (_text(attributes.get("name")) if isinstance(attributes, dict) else "")
+        or _text(entity.get("name"))
+        or _text(entity.get("displayText"))
+    )
+
+
+def _lineage_asset_ids(nodes: Any, *, indexed: bool) -> set[str]:
+    """Require a unique ID and displayable name for every asset in the view."""
+    if not isinstance(nodes, dict if indexed else list):
+        return set()
+    entries = nodes.items() if indexed else ((None, node) for node in nodes)
+    ids: set[str] = set()
+    for key, node in entries:
+        if not isinstance(node, dict) or (indexed and node.get("guid", key) != key):
+            return set()
+        guid = _text(key if indexed else node.get("guid"))
+        name = _entity_name(node) if indexed else _text(node.get("name"))
+        if not guid or guid in ids or not name:
+            return set()
+        ids.add(guid)
+    return ids
+
+
 def _is_lineage_graph(graph: Any) -> bool:
-    """Recognize explicit graphs and Atlan's GUID-indexed traversal results."""
-    if not isinstance(graph, dict):
-        return False
-    if all(isinstance(graph.get(key), list) for key in ("nodes", "edges", "roots")):
-        return True
-
-    entities = graph.get("guid_entity_map")
-    relations = graph.get("relations")
-    if not isinstance(entities, dict) or not isinstance(relations, list):
+    """Match the UI's native graph requirements before granting a view."""
+    if not isinstance(graph, dict) or graph.get("direction") not in (
+        "UPSTREAM",
+        "DOWNSTREAM",
+        "BOTH",
+    ):
         return False
 
-    def has_entity(guid: Any) -> bool:
-        return (
-            isinstance(guid, str)
-            and bool(guid)
-            and isinstance(entities.get(guid), dict)
-        )
+    roots = graph.get("roots")
+    indexed = "guid_entity_map" in graph
+    if indexed:
+        base = graph.get("base_entity_guid")
+        roots = base if isinstance(base, list) else [base]
+        nodes, edges = graph["guid_entity_map"], graph.get("relations")
+        source, target = "from_entity_id", "to_entity_id"
+    else:
+        nodes, edges = graph.get("nodes"), graph.get("edges")
+        source, target = "source", "target"
 
-    base = graph.get("base_entity_guid")
-    roots = base if isinstance(base, list) else [base]
-    if not roots or not all(has_entity(guid) for guid in roots):
+    if not isinstance(roots, list) or not roots or not isinstance(edges, list):
+        return False
+    ids = _lineage_asset_ids(nodes, indexed=indexed)
+    if not all(isinstance(root, str) and root in ids for root in roots):
         return False
     return all(
         isinstance(edge, dict)
-        and has_entity(edge.get("from_entity_id"))
-        and has_entity(edge.get("to_entity_id"))
-        for edge in relations
+        and _text(edge.get(source)) in ids
+        and _text(edge.get(target)) in ids
+        for edge in edges
     )
 
 
@@ -312,6 +344,18 @@ async def _call_lineage_tool(
         result = await coroutine(**kwargs)
     finally:
         captured = take_captured_call_tool_result()
+    # Only paired tools have an artifact channel. Preserve content-only responses,
+    # including two-character strings that would otherwise unpack successfully.
+    if (
+        isinstance(result, str)
+        and getattr(tool, "response_format", None) == "content_and_artifact"
+    ):
+        result = (result, None)
+    if not isinstance(result, tuple) or len(result) != 2:
+        return result
+    content, artifact = result
+    if artifact is not None and not isinstance(artifact, dict):
+        return result
     if not captured or captured.get("isError"):
         return result
     payload = captured.get("structuredContent")
@@ -320,7 +364,6 @@ async def _call_lineage_tool(
     graph = payload.get("lineage", payload)
     if not _is_lineage_graph(graph):
         return result
-    content, artifact = result
     # Do not forward server-private _meta or unrelated content blocks
     # to the native renderer. The ordinary model response is unchanged.
     return content, {
